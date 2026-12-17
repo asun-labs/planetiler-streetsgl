@@ -1,0 +1,34 @@
+.DS_Store
+
+target/
+.flattened-pom.xml
+*.jar
+!.mvn/wrapper/*.jar
+*.log
+
+# idea
+*/.idea
+.idea/*
+*.iml
+!.idea/codeStyles
+!.idea/vcs.xml
+!.idea/eclipseCodeFormatter.xml
+!.idea/jsonSchemas.xml
+
+# eclipse
+.classpath
+.project
+.settings
+bin/
+
+TODO
+
+data/
+*-unzipped/
+
+# local run artifacts
+planet-logs/
+layerstats/
+*.mbtiles
+*.pmtiles
+*.osm.pbf
