@@ -17,9 +17,9 @@ Modifications introduced by the Streets GL edition:
 - OMBBs and poles of inaccessibility are embedded into polygons.
 
 Additional changes in this repository:
-- Java 16 source/target compatibility: pattern-matching `switch` expressions rewritten as classic
-  `if-else` / enum `switch` so the project builds on JDK 16+ toolchains.
-- JTS pinned to released versions (`1.19.0` in core, `1.20.0` elsewhere) instead of `1.20.0-SNAPSHOT`.
+- Selected pattern-matching `switch` expressions have been rewritten using classic
+  `if-else` or enum `switch` syntax. The Maven build requires JDK 21.
+- The core, examples and distribution modules share JTS `1.20.0` through the parent POM.
 - The `planetiler-openmaptiles` submodule is vendored directly into this repository (see its
   [LICENSE.md](planetiler-openmaptiles/LICENSE.md)); no `--recurse-submodules` needed.
 
@@ -29,7 +29,7 @@ Clone this repository:
 
 `git clone https://github.com/asun-labs/planetiler-streetsgl.git`
 
-Install Java 17+ (JDK 16+ also works) and use the bundled Maven wrapper (`mvnw` / `mvnw.cmd`).
+Install JDK 21, set `JAVA_HOME` to the JDK directory and use the bundled Maven wrapper (`mvnw` / `mvnw.cmd`).
 
 Download planet PBF and water polygons:
 
@@ -67,6 +67,20 @@ tileserver-gl-light data/data.mbtiles -p 8081
 ```
 
 Tiles served by `tileserver-gl-light` are available at `http://localhost:8081/data/data/{z}/{x}/{y}.pbf`.
+
+## Standalone POI labels
+
+With the packaged JAR, `--poi-labels-only=true` writes a separate MBTiles containing the `poi_labels` point layer. Set `--bounds` to the area of interest and `--output` to a new file. The example uses the Lumphini Park area.
+
+```powershell
+java -Xmx2g -cp planetiler-dist/target/planetiler-dist-0.8-SNAPSHOT-with-deps.jar com.onthegomap.planetiler.examples.StreetsProfile --poi-labels-only=true '--osm-path=path/to/thailand.osm.pbf' '--bounds=100.5368,13.7248,100.549,13.7347' --minzoom=13 --maxzoom=16 --output=data/poi-labels.mbtiles
+```
+
+The layer stores the category, matching OSM key and value, OSM element ID, and available names. Named landmarks are available at Z13 and supported POIs at Z16. The existing `--park-labels-only` mode writes the separate `park_labels` layer. Cesium can load both files alongside the base tiles.
+
+## Bangkok administrative labels
+
+Run `com.onthegomap.planetiler.examples.BangkokPlaceLabels` from the packaged JAR with `--osm-path=...` and `--output=data/bangkok-place-labels.mbtiles`. It builds the `place_labels` layer from Bangkok relation `92277` and its districts and subdistricts, retaining the administrative level and parent relation ID. The city is available at Z9, districts are added at Z13, and subdistricts at Z16.
 
 Original README.md below.
 

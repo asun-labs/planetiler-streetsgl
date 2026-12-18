@@ -8,6 +8,7 @@ import com.onthegomap.planetiler.Planetiler;
 import com.onthegomap.planetiler.Profile;
 import com.onthegomap.planetiler.VectorTile;
 import com.onthegomap.planetiler.config.Arguments;
+import com.onthegomap.planetiler.geo.GeoUtils;
 import com.onthegomap.planetiler.geo.GeometryException;
 import com.onthegomap.planetiler.reader.SourceFeature;
 import com.onthegomap.planetiler.reader.osm.OsmElement;
@@ -28,6 +29,20 @@ import org.locationtech.jts.algorithm.construct.MaximumInscribedCircle;
 import org.locationtech.jts.geom.LineString;
 
 public class StreetsProfile implements Profile {
+  enum Output { FULL, PARKS, POIS }
+
+  private final Output output;
+  private final Envelope labelBounds;
+
+  public StreetsProfile() {
+    this(Output.FULL, null);
+  }
+
+  StreetsProfile(Output output, Envelope labelBounds) {
+    this.output = output;
+    this.labelBounds = labelBounds;
+  }
+
   @Override
   public String name() {
     return "Streets GL Profile";
@@ -621,7 +636,19 @@ public class StreetsProfile implements Profile {
 
   @Override
   public void processFeature(SourceFeature sourceFeature, FeatureCollector features) {
+    // A subway station or underground car park still has a POI on the surface map.
+    if (output != Output.PARKS) {
+      addPoiLabel(sourceFeature, features);
+    }
+    if (output == Output.POIS) {
+      return;
+    }
     if (StreetsUtils.isUnderground(sourceFeature)) {
+      return;
+    }
+
+    addParkLabel(sourceFeature, features);
+    if (output == Output.PARKS) {
       return;
     }
 
@@ -640,6 +667,55 @@ public class StreetsProfile implements Profile {
 
     if (sourceFeature.isPoint()) {
       processPoint(sourceFeature, features);
+    }
+  }
+
+  private void addParkLabel(SourceFeature sourceFeature, FeatureCollector features) {
+    if (!sourceFeature.hasTag("leisure", "park")) {
+      return;
+    }
+    var name = sourceFeature.getString("name");
+    if (name == null || name.isBlank() || (!sourceFeature.canBePolygon() && !sourceFeature.isPoint())) {
+      return;
+    }
+    addPointLabel(sourceFeature, features, "park_labels", "park", name, true);
+  }
+
+  private void addPoiLabel(SourceFeature sourceFeature, FeatureCollector features) {
+    var poi = StreetsPoi.match(sourceFeature);
+    if (poi == null || !(sourceFeature.isPoint() || sourceFeature.canBePolygon() || sourceFeature.canBeLine())) {
+      return;
+    }
+    var name = sourceFeature.getString("name", "").strip();
+    if (name.isEmpty()) {
+      name = sourceFeature.getString("name:en", "").strip();
+    }
+    var label = addPointLabel(sourceFeature, features, "poi_labels", poi.category(), name,
+      poi.showInOverview() && !name.isEmpty());
+    if (label != null) {
+      label.setAttr("osmKey", poi.key()).setAttr("osmValue", poi.value());
+    }
+  }
+
+  private FeatureCollector.Feature addPointLabel(SourceFeature sourceFeature, FeatureCollector features,
+    String layer, String category, String name, boolean overview) {
+    try {
+      var anchor = sourceFeature.isPoint() ? sourceFeature.worldGeometry() : sourceFeature.pointOnSurface();
+      if (anchor.isEmpty() ||
+        (labelBounds != null && !labelBounds.covers(GeoUtils.worldToLatLonCoords(anchor).getCoordinate()))) {
+        return null;
+      }
+      var label = features.geometry(layer, anchor);
+      setCommonFeatureParams(label, sourceFeature);
+      return label.setAttr("name", name.isBlank() ? null : name)
+        .setAttr("name:en", sourceFeature.getString("name:en"))
+        .setAttr("category", category)
+        .setZoomRange(overview ? 13 : 16, 16)
+        .setZoomLevels(overview ? List.of(13, 16) : List.of(16))
+        .setBufferPixels(0);
+    } catch (GeometryException error) {
+      error.log("Error finding a label point for " + category + " " + sourceFeature.id());
+      return null;
     }
   }
 
@@ -678,12 +754,23 @@ public class StreetsProfile implements Profile {
   }
 
   public static void run(Arguments args) throws Exception {
-    Planetiler.create(args)
-      .setProfile(new StreetsProfile())
-      .addOsmSource("osm", Path.of("data", "sources", "planet.osm.pbf"))
-      .addShapefileSource("water", Path.of("data", "sources", "water-polygons-split-3857", "water_polygons.shp"))
-      .overwriteOutput(Path.of("data", "data.mbtiles"))
-      .run();
+    var parkLabelsOnly = args.getBoolean("park_labels_only", "only generate named park labels", false);
+    var poiLabelsOnly = args.getBoolean("poi_labels_only", "only generate OSM POI labels", false);
+    if (parkLabelsOnly && poiLabelsOnly) {
+      throw new IllegalArgumentException("Choose only one of --park-labels-only and --poi-labels-only");
+    }
+    var output = parkLabelsOnly ? Output.PARKS : poiLabelsOnly ? Output.POIS : Output.FULL;
+    var labelBounds = output == Output.FULL ? null : args.bounds("bounds", "exact bounds for label anchors");
+    var planetiler = Planetiler.create(args)
+      .setProfile(new StreetsProfile(output, labelBounds))
+      .addOsmSource("osm", Path.of("data", "sources", "planet.osm.pbf"));
+    switch (output) {
+      case PARKS -> planetiler.setOutput(Path.of("data", "park-labels.mbtiles")).run();
+      case POIS -> planetiler.setOutput(Path.of("data", "poi-labels.mbtiles")).run();
+      case FULL -> planetiler.addShapefileSource("water",
+        Path.of("data", "sources", "water-polygons-split-3857", "water_polygons.shp"))
+        .overwriteOutput(Path.of("data", "data.mbtiles")).run();
+    }
   }
 
   @Override
