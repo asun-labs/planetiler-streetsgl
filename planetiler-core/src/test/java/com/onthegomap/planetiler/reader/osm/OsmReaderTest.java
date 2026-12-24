@@ -701,6 +701,11 @@ class OsmReaderTest {
     SourceFeature feature = reader.processWayPass2(way, nodeCache);
 
     assertEquals(List.of(), feature.relationInfo(TestRelInfo.class));
+    var child = new OsmElement.Relation(3);
+    child.setTag("type", "multipolygon");
+    child.members().add(new OsmElement.Relation.Member(OsmElement.Type.WAY, 3, "outer"));
+    assertEquals(List.of(new OsmReader.RelationMember<>("rolename", new TestRelInfo(1, "name"))),
+      reader.processRelationPass2(child, nodeCache).relationInfo(TestRelInfo.class));
   }
 
   private OsmReader newOsmReader() {

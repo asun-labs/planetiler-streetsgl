@@ -14,7 +14,6 @@ import com.onthegomap.planetiler.reader.SourceFeature;
 import com.onthegomap.planetiler.reader.osm.OsmElement;
 import com.onthegomap.planetiler.reader.osm.OsmRelationInfo;
 import com.onthegomap.planetiler.reader.osm.OsmSourceFeature;
-import com.onthegomap.planetiler.util.MemoryEstimator;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -389,22 +388,30 @@ public class StreetsProfile implements Profile {
       return true;
     }
 
-    if (
-      (
-        sourceFeature.hasTag("building:part") &&
-          !sourceFeature.getTag("building:part").equals("no")
-      ) || (
-        sourceFeature.hasTag("building") &&
-          !sourceFeature.getTag("building").equals("no") &&
-          !this.isBuildingOutline(sourceFeature)
-      )
-    ) {
-      Boolean isPart = sourceFeature.hasTag("building:part");
-      String buildingType = isPart ? (String) sourceFeature.getTag("building:part") : (String) sourceFeature.getTag("building");
+    var memberships = sourceFeature.relationInfo(BuildingRelationInfo.class);
+    boolean outline = false;
+    BuildingRelationInfo parent = null;
+    for (var member : memberships) {
+      if ("outline".equals(member.role())) {
+        outline = true;
+      } else if ("part".equals(member.role()) &&
+        (parent == null || member.relation().id() < parent.id())) {
+        parent = member.relation();
+      }
+    }
+    // A closed role=part member can lack building:part entirely. An explicit
+    // negative tag is not a part. Never extrude the relation outline on top.
+    String part = sourceFeature.getString("building:part");
+    String building = sourceFeature.getString("building");
+    boolean isPart = !"no".equals(part) && ((part != null && !part.isBlank()) || parent != null);
+    if (isPart || (!outline && building != null && !"no".equals(building))) {
+      String buildingType = isPart && part != null && !part.isBlank() ? part :
+        building == null || "no".equals(building) ? "yes" : building;
 
       var feature = features.polygon("buildings")
         .setAttr("type", "building")
         .setAttr("isPart", isPart)
+        .setAttr("buildingPartType", isPart ? buildingType : null)
         .setAttr("buildingType", buildingType)
         .setAttr("name", sourceFeature.getTag("name"))
         .setAttr("height", StreetsUtils.getHeight(sourceFeature))
@@ -415,7 +422,6 @@ public class StreetsProfile implements Profile {
         .setAttr("roofHeight", StreetsUtils.getRoofHeight(sourceFeature))
         .setAttr("roofLevels", StreetsUtils.getRoofLevels(sourceFeature))
         .setAttr("roofMaterial", StreetsUtils.getRoofMaterial(sourceFeature))
-        .setAttr("roofMaterial", StreetsUtils.getRoofMaterial(sourceFeature))
         .setAttr("roofType", StreetsUtils.getRoofShape(sourceFeature))
         .setAttr("roofOrientation", StreetsUtils.getRoofOrientation(sourceFeature))
         .setAttr("roofDirection", StreetsUtils.getRoofDirection(sourceFeature))
@@ -425,6 +431,25 @@ public class StreetsProfile implements Profile {
         .setAttr("windows", StreetsUtils.getBuildingWindows(sourceFeature))
         .setAttr("defaultRoof", StreetsUtils.getBuildingDefaultRoof(sourceFeature));
 
+      if (isPart && parent != null) {
+        feature.setAttr("buildingRelationId", parent.id());
+        if (parent.outlineId() > 0) {
+          feature.setAttr("buildingOutlineId", parent.outlineId())
+            .setAttr("buildingOutlineType", parent.outlineType());
+        }
+        if (memberships.size() > 1) {
+          var ids = memberships.stream().filter(m -> "part".equals(m.role()))
+            .map(m -> m.relation().id()).distinct().sorted().map(String::valueOf).toList();
+          if (ids.size() > 1) {
+            feature.setAttr("buildingRelationIds", String.join(";", ids));
+          }
+        }
+      }
+      for (String key : BUILDING_SIGNALS) {
+        if (sourceFeature.hasTag(key)) {
+          feature.setAttr(key, sourceFeature.getString(key));
+        }
+      }
       setPolygonOMBB(feature);
       setCommonFeatureParams(feature, sourceFeature);
 
@@ -725,10 +750,12 @@ public class StreetsProfile implements Profile {
 
       feature
         .setAttr("osmId", sourceFeature.id())
-        .setAttr("osmType", element instanceof OsmElement.Node ? 0 :
-          element instanceof OsmElement.Way ? 1 :
-            element instanceof OsmElement.Relation ? 2 : null
-        );
+        .setAttr("osmType", switch (element.type()) {
+          case NODE -> 0;
+          case WAY -> 1;
+          case RELATION -> 2;
+          default -> null;
+        });
     }
 
     feature
@@ -835,9 +862,8 @@ public class StreetsProfile implements Profile {
         }
       }
 
-      for (VectorTile.Feature item : items) {
-        item.tags().remove("isPart");
-      }
+      // Keep isPart (including false) so an SDK can distinguish this schema
+      // from older tiles that discarded membership after outline processing.
     }
 
     return items;
@@ -846,29 +872,24 @@ public class StreetsProfile implements Profile {
   @Override
   public List<OsmRelationInfo> preprocessOsmRelation(OsmElement.Relation relation) {
     if (relation.hasTag("type", "building")) {
-      return List.of(new BuildingRelationInfo(relation.id()));
+      var outline = relation.members().stream()
+        .filter(m -> "outline".equals(m.role()) && m.type() != OsmElement.Type.NODE)
+        .findFirst().orElse(null);
+      return List.of(new BuildingRelationInfo(relation.id(), outline == null ? 0 : outline.ref(),
+        outline == null ? 0 : outline.type() == OsmElement.Type.WAY ? 1 : 2));
     }
 
     return null;
   }
 
-  private record BuildingRelationInfo(long id) implements OsmRelationInfo {
+  private static final List<String> BUILDING_SIGNALS = List.of("wikidata", "wikipedia", "historic", "heritage",
+    "landmark", "tourism", "man_made", "building:architecture", "architect", "tower:type", "3dmr");
+
+  private record BuildingRelationInfo(long id, long outlineId, int outlineType) implements OsmRelationInfo {
     @Override
     public long estimateMemoryUsageBytes() {
-      return CLASS_HEADER_BYTES + MemoryEstimator.estimateSizeLong(id);
+      return CLASS_HEADER_BYTES + 2 * Long.BYTES + Integer.BYTES;
     }
-  }
-
-  private boolean isBuildingOutline(SourceFeature sourceFeature) {
-    var relations = sourceFeature.relationInfo(BuildingRelationInfo.class);
-
-    for (var relation : relations) {
-      if ("outline".equals(relation.role())) {
-        return true;
-      }
-    }
-
-    return false;
   }
 
   private boolean isArea(SourceFeature sourceFeature) {

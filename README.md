@@ -59,6 +59,23 @@ For local testing it's advised to generate tiles for small regions. You can down
 
 To run the tile generator on a small machine you can use `java -cp planetiler-dist/target/*-with-deps.jar com.onthegomap.planetiler.examples.StreetsProfile`.
 
+### Building parts in the Streets GL profile
+
+The Z16 `buildings` layer keeps `osmId`, `osmType` and `buildingType` compatible with existing consumers.
+Use `isPart` to distinguish a standalone building from a part. Parts have a `buildingPartType` derived from
+`building:part`, falling back to `building` or `yes` for polygon members with role `part` in a
+`type=building` relation. Explicit `building:part=no` takes precedence.
+
+For related parts, `buildingRelationId` is the numeric OSM relation ID. If more than one relation claims
+the part, the primary ID is the smallest and `buildingRelationIds` lists the sorted IDs separated by
+semicolons. When available, `buildingOutlineId` and `buildingOutlineType` identify the primary relation's
+first outline (1 for way, 2 for relation). The outline is not extruded a second time. Part IDs remain
+independent. A part can also exist without any relation, so clients should not require a parent ID.
+
+Older archives may lack all of these fields. Rebuild from the original OSM extract to include parts
+identified only by relation membership. Serving an old MBTiles archive with a new tile server does not
+regenerate its vector content.
+
 For local testing you can use `tileserver-gl-light` to serve tiles:
 
 ```
