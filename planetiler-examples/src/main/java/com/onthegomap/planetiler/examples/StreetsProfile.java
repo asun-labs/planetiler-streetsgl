@@ -7,16 +7,18 @@ import com.onthegomap.planetiler.FeatureMerge;
 import com.onthegomap.planetiler.Planetiler;
 import com.onthegomap.planetiler.Profile;
 import com.onthegomap.planetiler.VectorTile;
+import com.onthegomap.planetiler.archive.TileArchiveConfig;
 import com.onthegomap.planetiler.config.Arguments;
+import com.onthegomap.planetiler.config.PlanetilerConfig;
 import com.onthegomap.planetiler.geo.GeoUtils;
 import com.onthegomap.planetiler.geo.GeometryException;
 import com.onthegomap.planetiler.reader.SourceFeature;
 import com.onthegomap.planetiler.reader.osm.OsmElement;
 import com.onthegomap.planetiler.reader.osm.OsmRelationInfo;
 import com.onthegomap.planetiler.reader.osm.OsmSourceFeature;
+import com.onthegomap.planetiler.stats.Stats;
 
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.Consumer;
@@ -31,6 +33,7 @@ public class StreetsProfile implements Profile {
   enum Output { FULL, PARKS, POIS }
 
   private final Output output;
+  private final BuildingProfile buildings;
   private final Envelope labelBounds;
 
   public StreetsProfile() {
@@ -38,6 +41,12 @@ public class StreetsProfile implements Profile {
   }
 
   StreetsProfile(Output output, Envelope labelBounds) {
+    this(output, labelBounds, output == Output.FULL ? new BuildingProfile(
+      new FeatureCollector.Factory(PlanetilerConfig.defaults(), Stats.inMemory()), null, null) : null);
+  }
+
+  private StreetsProfile(Output output, Envelope labelBounds, BuildingProfile buildings) {
+    this.buildings = buildings;
     this.output = output;
     this.labelBounds = labelBounds;
   }
@@ -379,15 +388,7 @@ public class StreetsProfile implements Profile {
     feature.setAttr("@poiR", poi.getLength());
   }
 
-  private boolean processArea(SourceFeature sourceFeature, FeatureCollector features) {
-    if (StreetsUtils.isWater(sourceFeature)) {
-      var feature = features.polygon("water")
-        .setAttr("type", "water");
-
-      setWaterFeatureParams(feature, sourceFeature);
-      return true;
-    }
-
+  void collectBuilding(SourceFeature sourceFeature, FeatureCollector features) {
     var memberships = sourceFeature.relationInfo(BuildingRelationInfo.class);
     boolean outline = false;
     BuildingRelationInfo parent = null;
@@ -400,11 +401,11 @@ public class StreetsProfile implements Profile {
       }
     }
     // A closed role=part member can lack building:part entirely. An explicit
-    // negative tag is not a part. Never extrude the relation outline on top.
+    // negative tag is not a part. Indexed cuts also need the non-rendered outline.
     String part = sourceFeature.getString("building:part");
     String building = sourceFeature.getString("building");
     boolean isPart = !"no".equals(part) && ((part != null && !part.isBlank()) || parent != null);
-    if (isPart || (!outline && building != null && !"no".equals(building))) {
+    if (isPart || outline || (building != null && !"no".equals(building))) {
       String buildingType = isPart && part != null && !part.isBlank() ? part :
         building == null || "no".equals(building) ? "yes" : building;
 
@@ -454,6 +455,16 @@ public class StreetsProfile implements Profile {
       setCommonFeatureParams(feature, sourceFeature);
 
       feature.setBufferPixels(isPart ? 512 : 256);
+    }
+  }
+
+  private boolean processArea(SourceFeature sourceFeature, FeatureCollector features) {
+    if (StreetsUtils.isWater(sourceFeature)) {
+      var feature = features.polygon("water")
+        .setAttr("type", "water");
+
+      setWaterFeatureParams(feature, sourceFeature);
+      return true;
     }
 
     if (isArea(sourceFeature)) {
@@ -668,6 +679,7 @@ public class StreetsProfile implements Profile {
     if (output == Output.POIS) {
       return;
     }
+    if (buildings != null) buildings.collect(this, sourceFeature);
     if (StreetsUtils.isUnderground(sourceFeature)) {
       return;
     }
@@ -788,21 +800,36 @@ public class StreetsProfile implements Profile {
     }
     var output = parkLabelsOnly ? Output.PARKS : poiLabelsOnly ? Output.POIS : Output.FULL;
     var labelBounds = output == Output.FULL ? null : args.bounds("bounds", "exact bounds for label anchors");
-    var planetiler = Planetiler.create(args)
-      .setProfile(new StreetsProfile(output, labelBounds))
-      .addOsmSource("osm", Path.of("data", "sources", "planet.osm.pbf"));
-    switch (output) {
-      case PARKS -> planetiler.setOutput(Path.of("data", "park-labels.mbtiles")).run();
-      case POIS -> planetiler.setOutput(Path.of("data", "poi-labels.mbtiles")).run();
-      case FULL -> planetiler.addShapefileSource("water",
-        Path.of("data", "sources", "water-polygons-split-3857", "water_polygons.shp"))
-        .overwriteOutput(Path.of("data", "data.mbtiles")).run();
+    var planetiler = Planetiler.create(args);
+    Path fallback = Path.of("data", "data.mbtiles");
+    if (output != Output.FULL) {
+      planetiler.setProfile(new StreetsProfile(output, labelBounds))
+        .addOsmSource("osm", Path.of("data", "sources", "planet.osm.pbf"))
+        .setOutput(Path.of("data", output == Output.PARKS ? "park-labels.mbtiles" : "poi-labels.mbtiles")).run();
+      return;
+    }
+
+    var dest = TileArchiveConfig.from(args.getString("output", "output tile archive URI", fallback.toString()));
+    Path archive = dest.format() == TileArchiveConfig.Format.MBTILES ? dest.getLocalPath() : null;
+    try (var buildings = new BuildingProfile(new FeatureCollector.Factory(planetiler.config(), planetiler.stats()),
+      args.bounds("bounds", "building extent"), archive)) {
+      planetiler.setProfile(new StreetsProfile(Output.FULL, null, buildings))
+        .addOsmSource("osm", Path.of("data", "sources", "planet.osm.pbf"))
+        .addShapefileSource("water", Path.of("data", "sources", "water-polygons-split-3857", "water_polygons.shp"))
+        .overwriteOutput(fallback).run();
+      buildings.publish();
     }
   }
 
   @Override
   public void finish(String name, FeatureCollector.Factory featureCollectors, Consumer<FeatureCollector.Feature> next) {
-    System.out.println("Finished");
+    if (buildings != null && !"water".equals(name)) buildings.finish(featureCollectors, next);
+  }
+
+  @Override
+  public void release() {
+    // OsmReader logs finish exceptions. Never publish a map with missing buildings.
+    if (buildings != null) buildings.check();
   }
 
   @Override
@@ -812,66 +839,21 @@ public class StreetsProfile implements Profile {
     }
 
     if (layer.equals("buildings")) {
-      boolean hasParts = false;
-
-      for (VectorTile.Feature item : items) {
-        if ((boolean) item.tags().get("isPart")) {
-          hasParts = true;
-          break;
-        }
+      // Grouping already removed duplicate shells before clipping.
+      var tile = new Envelope(0, 256, 0, 256);
+      for (var it = items.iterator(); it.hasNext();) {
+        var f = it.next();
+        if (Boolean.TRUE.equals(f.tags().get("isPart")) &&
+          !tile.intersects(f.geometry().decode().getEnvelopeInternal())) it.remove();
       }
-
-      if (hasParts) {
-        var parts = new ArrayList<BuildingPartWithEnvelope>();
-        var outlines = new ArrayList<BuildingOutlineWithEnvelope>();
-
-        for (VectorTile.Feature item : items) {
-          Geometry geometry = item.geometry().decode();
-          Envelope bbox = geometry.getEnvelopeInternal();
-
-          boolean isPart = (boolean) item.tags().get("isPart");
-
-          if (isPart) {
-            parts.add(new BuildingPartWithEnvelope(item, geometry, bbox));
-          } else {
-            outlines.add(new BuildingOutlineWithEnvelope(item, geometry, bbox));
-          }
-        }
-
-        for (BuildingOutlineWithEnvelope outline : outlines) {
-          for (BuildingPartWithEnvelope part : parts) {
-            if (!outline.envelope.intersects(part.envelope)) {
-              continue;
-            }
-
-            outline.geometryCopy = outline.geometryCopy.difference(part.geometry);
-          }
-
-          var initialOutlineArea = outline.geometry.getArea();
-          var newOutlineArea = outline.geometryCopy.getArea();
-
-          if (newOutlineArea / initialOutlineArea < 0.1) {
-            items.remove(outline.feature);
-          }
-        }
-
-        for (BuildingPartWithEnvelope part : parts) {
-          if (!part.envelope.intersects(BuildingPartWithEnvelope.TileBoundsEnvelope)) {
-            items.remove(part.feature);
-          }
-        }
-      }
-
-      // Keep isPart (including false) so an SDK can distinguish this schema
-      // from older tiles that discarded membership after outline processing.
     }
-
     return items;
   }
 
   @Override
   public List<OsmRelationInfo> preprocessOsmRelation(OsmElement.Relation relation) {
     if (relation.hasTag("type", "building")) {
+      if (buildings != null) buildings.relation(relation);
       var outline = relation.members().stream()
         .filter(m -> "outline".equals(m.role()) && m.type() != OsmElement.Type.NODE)
         .findFirst().orElse(null);
@@ -896,31 +878,4 @@ public class StreetsProfile implements Profile {
     return sourceFeature.hasTag("area", "yes") || sourceFeature.hasTag("type", "multipolygon");
   }
 
-  private static class BuildingPartWithEnvelope {
-    static final Envelope TileBoundsEnvelope = new Envelope(-4, 260, -4, 260);
-
-    VectorTile.Feature feature;
-    Geometry geometry;
-    Envelope envelope;
-
-    public BuildingPartWithEnvelope(VectorTile.Feature feature, Geometry geometry, Envelope envelope) {
-      this.feature = feature;
-      this.geometry = geometry;
-      this.envelope = envelope;
-    }
-  }
-
-  private static class BuildingOutlineWithEnvelope {
-    VectorTile.Feature feature;
-    Geometry geometry;
-    Geometry geometryCopy;
-    Envelope envelope;
-
-    public BuildingOutlineWithEnvelope(VectorTile.Feature feature, Geometry geometry, Envelope envelope) {
-      this.feature = feature;
-      this.geometry = geometry;
-      this.envelope = envelope;
-      this.geometryCopy = geometry.copy();
-    }
-  }
 }

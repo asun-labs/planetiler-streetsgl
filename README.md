@@ -1,5 +1,7 @@
 # Planetiler (Streets GL Edition)
 
+[默认全图切片与建筑关系索引](BUILDING-INDEX.md)
+
 Standalone tile-generation service for [sdk-vectortile-cesium](https://github.com/asun-labs/sdk-vectortile-cesium):
 it turns OpenStreetMap `.osm.pbf` extracts into Streets GL-compatible vector tiles packed in an MBTiles file.
 
@@ -53,7 +55,7 @@ Run the tile generator and save the output to `planet.log`:
 java -Xmx110g -XX:MaxHeapFreeRatio=40 -cp planetiler-dist/target/*-with-deps.jar com.onthegomap.planetiler.examples.StreetsProfile --nodemap-type=array --storage=ram 2>&1 | tee >(cat > planet.log)
 ```
 
-Tested on [AWS EC2 r6id.4xlarge](https://instances.vantage.sh/aws/ec2/r6id.4xlarge?region=eu-central-1&os=linux&cost_duration=hourly&reserved_term=Standard.noUpfront) (16 vCPUs, 128GB RAM, 800GB storage). On this machine the generation process for the whole planet takes around 2.5 hours. The resulting database is around 220GB in size.
+The original profile, before the building index was added, was tested on [AWS EC2 r6id.4xlarge](https://instances.vantage.sh/aws/ec2/r6id.4xlarge?region=eu-central-1&os=linux&cost_duration=hourly&reserved_term=Standard.noUpfront) (16 vCPUs, 128GB RAM, 800GB storage). On this machine the generation process for the whole planet takes around 2.5 hours. The resulting database is around 220GB in size.
 
 For local testing it's advised to generate tiles for small regions. You can download small portions of OSM data using [Protomaps](https://app.protomaps.com/downloads/osm).
 
@@ -61,16 +63,19 @@ To run the tile generator on a small machine you can use `java -cp planetiler-di
 
 ### Building parts in the Streets GL profile
 
+The default full-map run includes buildings-v2 at Z16. It writes one complete MBTiles archive, a matching
+`.mbtiles.sqlite` building index and a `.mbtiles.json` summary. No extra building pass or switch is required.
+Related parts share `buildingId`, `associationSource`, `partCount` and `hasParts`. When known, `buildingName`
+and `buildingHeight` describe the whole building. Use `building_outlines` for lookup only.
+
 The Z16 `buildings` layer keeps `osmId`, `osmType` and `buildingType` compatible with existing consumers.
 Use `isPart` to distinguish a standalone building from a part. Parts have a `buildingPartType` derived from
 `building:part`, falling back to `building` or `yes` for polygon members with role `part` in a
 `type=building` relation. Explicit `building:part=no` takes precedence.
 
-For related parts, `buildingRelationId` is the numeric OSM relation ID. If more than one relation claims
-the part, the primary ID is the smallest and `buildingRelationIds` lists the sorted IDs separated by
-semicolons. When available, `buildingOutlineId` and `buildingOutlineType` identify the primary relation's
-first outline (1 for way, 2 for relation). The outline is not extruded a second time. Part IDs remain
-independent. A part can also exist without any relation, so clients should not require a parent ID.
+Members of a verified building relation retain the numeric `buildingRelationId` and the outer shell's
+`buildingOutlineId` and `buildingOutlineType` (1 for way, 2 for relation). Part IDs remain independent.
+The index records conflicting or incomplete relations for review. Do not assume every part has a parent.
 
 Older archives may lack all of these fields. Rebuild from the original OSM extract to include parts
 identified only by relation membership. Serving an old MBTiles archive with a new tile server does not
